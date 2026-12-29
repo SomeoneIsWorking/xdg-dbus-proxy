@@ -401,6 +401,15 @@ struct FlatpakProxyClient
 
   /* The unique name the bus gave this client, once Hello is answered */
   char       *unique_id;
+
+  /* Routing data (--route): */
+  char       *route_name_owner; /* unique owner of route_name, or NULL */
+  char       *route_to_owner; /* unique owner of route_to, or NULL */
+  gboolean    route_ready; /* Hello was sent */
+  guint32     route_name_serial; /* our pending GetNameOwner of route_name, or 0 */
+  guint32     route_to_serial; /* our pending GetNameOwner of route_to, or 0 */
+  GHashTable *route_calls; /* serials of routed calls without a reply yet */
+  GHashTable *route_objects; /* paths those calls were answered with */
 };
 
 typedef struct
@@ -421,6 +430,11 @@ struct FlatpakProxy
   gboolean       filter;
   gboolean       sloppy_names;
   gboolean       peers_talk;
+
+  /* Calls of route_interface on route_name go to route_to; all NULL without --route */
+  char          *route_name;
+  char          *route_to;
+  char          *route_interface;
 
   GHashTable    *filters;
 };
@@ -510,6 +524,10 @@ flatpak_proxy_client_finalize (GObject *object)
   g_hash_table_destroy (client->get_owner_reply);
   g_hash_table_destroy (client->unique_id_policy);
   g_free (client->unique_id);
+  g_free (client->route_name_owner);
+  g_free (client->route_to_owner);
+  g_hash_table_destroy (client->route_calls);
+  g_hash_table_destroy (client->route_objects);
   g_hash_table_destroy (client->unique_id_owned_names);
   g_hash_table_destroy (client->expected_replies_from_bus);
   g_hash_table_destroy (client->expected_replies_from_client);
@@ -555,6 +573,8 @@ flatpak_proxy_client_init (FlatpakProxyClient *client)
                                                                 expected_reply_from_client_free,
                                                                 NULL);
   client->expected_replies_from_bus = g_hash_table_new (g_direct_hash, g_direct_equal);
+  client->route_calls = g_hash_table_new (g_direct_hash, g_direct_equal);
+  client->route_objects = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
 }
 
 static FlatpakProxyClient *
@@ -592,6 +612,30 @@ flatpak_proxy_set_peers_talk (FlatpakProxy *proxy,
                               gboolean      peers_talk)
 {
   proxy->peers_talk = peers_talk;
+}
+
+gboolean
+flatpak_proxy_add_route (FlatpakProxy *proxy,
+                         const char   *name,
+                         const char   *to,
+                         const char   *interface)
+{
+  if (proxy->route_name != NULL ||
+      !g_dbus_is_name (name) || g_dbus_is_unique_name (name) ||
+      !g_dbus_is_name (to) || g_dbus_is_unique_name (to) ||
+      !g_dbus_is_interface_name (interface))
+    return FALSE;
+
+  proxy->route_name = g_strdup (name);
+  proxy->route_to = g_strdup (to);
+  proxy->route_interface = g_strdup (interface);
+  return TRUE;
+}
+
+gboolean
+flatpak_proxy_options_agree (FlatpakProxy *proxy)
+{
+  return !proxy->filter || proxy->route_name == NULL;
 }
 
 static gboolean
@@ -826,6 +870,9 @@ flatpak_proxy_finalize (GObject *object)
 
   g_free (proxy->socket_path);
   g_free (proxy->dbus_address);
+  g_free (proxy->route_name);
+  g_free (proxy->route_to);
+  g_free (proxy->route_interface);
 
   G_OBJECT_CLASS (flatpak_proxy_parent_class)->finalize (object);
 }
@@ -2322,7 +2369,8 @@ get_arg0_string (Buffer *buffer)
   if (message != NULL &&
       (body = g_dbus_message_get_body (message)) != NULL &&
       (arg0 = g_variant_get_child_value (body, 0)) != NULL &&
-      g_variant_is_of_type (arg0, G_VARIANT_TYPE_STRING))
+      (g_variant_is_of_type (arg0, G_VARIANT_TYPE_STRING) ||
+       g_variant_is_of_type (arg0, G_VARIANT_TYPE_OBJECT_PATH)))
     return g_variant_dup_string (arg0, NULL);
 
   return NULL;
@@ -2691,6 +2739,197 @@ queue_wildcard_initial_name_ops (FlatpakProxyClient *client, Header *header, Buf
     }
 }
 
+/* Send the bus a call of our own; returns its serial */
+static guint32
+route_call_bus (FlatpakProxyClient *client, const char *member, GVariant *body)
+{
+  GDBusMessage *message = g_dbus_message_new_method_call ("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                                          "org.freedesktop.DBus", member);
+
+  g_dbus_message_set_body (message, body);
+  client->last_fake_serial++;
+  g_dbus_message_set_serial (message, client->last_fake_serial);
+  queue_outgoing_buffer (&client->bus_side, message_to_buffer (message));
+  g_object_unref (message);
+
+  return client->last_fake_serial;
+}
+
+/* Follow who owns @name; returns the serial of the call that asks for its owner now */
+static guint32
+route_follow_name (FlatpakProxyClient *client, const char *name)
+{
+  g_autofree char *match = g_strdup_printf ("type='signal',sender='org.freedesktop.DBus',"
+                                            "interface='org.freedesktop.DBus',"
+                                            "member='NameOwnerChanged',arg0='%s'", name);
+
+  /* The match comes first, so that no change is missed */
+  route_call_bus (client, "AddMatch", g_variant_new ("(s)", match));
+  return route_call_bus (client, "GetNameOwner", g_variant_new ("(s)", name));
+}
+
+/* Put @message in place of *@buffer */
+static void
+route_replace_buffer (Buffer **buffer, GDBusMessage *message)
+{
+  buffer_unref (*buffer);
+  *buffer = message_to_buffer (message);
+}
+
+static pid_t
+client_pid (FlatpakProxyClient *client)
+{
+  GSocket *socket = g_socket_connection_get_socket (client->client_side.connection);
+  g_autoptr(GCredentials) credentials = g_socket_get_credentials (socket, NULL);
+  pid_t pid = credentials != NULL ? g_credentials_get_unix_pid (credentials, NULL) : -1;
+
+  return MAX (pid, 0);
+}
+
+/* A message of the client's on its way to the bus: readdressed when it is routed */
+static void
+route_from_client (FlatpakProxyClient *client, Buffer **buffer)
+{
+  FlatpakProxy *proxy = client->proxy;
+  g_autoptr(Header) header = parse_header (*buffer, NULL);
+  g_autoptr(GDBusMessage) message = NULL;
+  gboolean new_call;
+
+  /* The bus judges what cannot be read */
+  if (header == NULL || header->type != G_DBUS_MESSAGE_TYPE_METHOD_CALL)
+    return;
+
+  if (!client->route_ready && is_dbus_method_call (header) &&
+      g_strcmp0 (header->member, "Hello") == 0)
+    {
+      client->route_ready = TRUE;
+      queue_outgoing_buffer (&client->bus_side, g_steal_pointer (buffer));
+      client->route_name_serial = route_follow_name (client, proxy->route_name);
+      client->route_to_serial = route_follow_name (client, proxy->route_to);
+      /* Read on once both owners are known */
+      stop_reading (&client->client_side);
+      return;
+    }
+
+  /* A message with file descriptors cannot be written anew here: it stays as it is */
+  if (client->route_to_owner == NULL || header->destination == NULL || header->unix_fds > 0 ||
+      (g_strcmp0 (header->destination, proxy->route_name) != 0 &&
+       g_strcmp0 (header->destination, client->route_name_owner) != 0))
+    return;
+
+  new_call = g_strcmp0 (header->interface, proxy->route_interface) == 0;
+  if (!new_call && !g_hash_table_contains (client->route_objects, header->path))
+    return;
+
+  message = g_dbus_message_new_from_blob ((*buffer)->data, (*buffer)->size, 0, NULL);
+  if (message == NULL)
+    return;
+
+  g_dbus_message_set_destination (message, client->route_to_owner);
+  if (new_call)
+    {
+      g_autofree char *path = g_strdup_printf ("/client/%d%s", (int) client_pid (client),
+                                               g_strcmp0 (header->path, "/") == 0 ? "" : header->path);
+
+      g_dbus_message_set_path (message, path);
+      if (client_message_generates_reply (header))
+        g_hash_table_add (client->route_calls, GUINT_TO_POINTER (header->serial));
+
+      /* The owner's name is what the answers will carry: a service the bus starts on demand is
+         started, as this call would have done */
+      if (client->route_name_owner == NULL)
+        route_call_bus (client, "StartServiceByName", g_variant_new ("(su)", proxy->route_name, 0));
+    }
+
+  if (proxy->log_messages)
+    g_print ("C%d: %s.%s routed to %s\n", header->serial, header->interface, header->member,
+             proxy->route_to);
+
+  route_replace_buffer (buffer, message);
+}
+
+static void
+route_set_owner (char **owner, const char *unique_name)
+{
+  g_free (*owner);
+  *owner = unique_name != NULL && *unique_name != 0 ? g_strdup (unique_name) : NULL;
+}
+
+/* A message of the bus's on its way to the client; *@buffer is NULL after one that was for us */
+static void
+route_from_bus (FlatpakProxyClient *client, Buffer **buffer)
+{
+  FlatpakProxy *proxy = client->proxy;
+  g_autoptr(Header) header = parse_header (*buffer, NULL);
+  g_autoptr(GDBusMessage) message = NULL;
+
+  if (header == NULL)
+    return;
+
+  if (is_reply (header) && header->reply_serial > MAX_CLIENT_SERIAL)
+    {
+      gboolean waited = client->route_name_serial != 0 || client->route_to_serial != 0;
+
+      if (header->reply_serial == client->route_name_serial ||
+          header->reply_serial == client->route_to_serial)
+        {
+          gboolean is_name = header->reply_serial == client->route_name_serial;
+          g_autofree char *owner = header->type == G_DBUS_MESSAGE_TYPE_METHOD_RETURN
+                                     ? get_arg0_string (*buffer) : NULL;
+
+          route_set_owner (is_name ? &client->route_name_owner : &client->route_to_owner, owner);
+          *(is_name ? &client->route_name_serial : &client->route_to_serial) = 0;
+        }
+
+      if (waited && client->route_name_serial == 0 && client->route_to_serial == 0 &&
+          !client->client_side.closed)
+        start_reading (&client->client_side);
+
+      g_clear_pointer (buffer, buffer_unref);
+      return;
+    }
+
+  if (header->type == G_DBUS_MESSAGE_TYPE_SIGNAL &&
+      g_strcmp0 (header->sender, "org.freedesktop.DBus") == 0 &&
+      g_strcmp0 (header->member, "NameOwnerChanged") == 0 &&
+      g_strcmp0 (header->signature, "sss") == 0)
+    {
+      const char *name, *before, *now;
+
+      message = g_dbus_message_new_from_blob ((*buffer)->data, (*buffer)->size, 0, NULL);
+      if (message == NULL)
+        return;
+
+      g_variant_get (g_dbus_message_get_body (message), "(&s&s&s)", &name, &before, &now);
+      if (g_strcmp0 (name, proxy->route_name) == 0)
+        route_set_owner (&client->route_name_owner, now);
+      else if (g_strcmp0 (name, proxy->route_to) == 0)
+        route_set_owner (&client->route_to_owner, now);
+      return;
+    }
+
+  if (header->sender == NULL || g_strcmp0 (header->sender, client->route_to_owner) != 0)
+    return;
+
+  if (is_reply (header) &&
+      g_hash_table_remove (client->route_calls, GUINT_TO_POINTER (header->reply_serial)) &&
+      header->type == G_DBUS_MESSAGE_TYPE_METHOD_RETURN &&
+      g_strcmp0 (header->signature, "o") == 0)
+    g_hash_table_add (client->route_objects, get_arg0_string (*buffer));
+  else if (header->type == G_DBUS_MESSAGE_TYPE_SIGNAL && header->path != NULL)
+    g_hash_table_remove (client->route_objects, header->path);
+
+  if (client->route_name_owner == NULL || header->unix_fds > 0)
+    return;
+
+  message = g_dbus_message_new_from_blob ((*buffer)->data, (*buffer)->size, 0, NULL);
+  if (message == NULL)
+    return;
+
+  g_dbus_message_set_sender (message, client->route_name_owner);
+  route_replace_buffer (buffer, message);
+}
+
 /*
  * Called when we received @buffer from the client side of @client:
  * it's an outgoing message from the sandboxed client to the bus.
@@ -2858,6 +3097,9 @@ handle_deny:
       if (buffer != NULL && expecting_reply != EXPECTED_REPLY_NONE)
         queue_expected_reply_from_bus (client, header->serial, expecting_reply);
     }
+
+  if (client->auth_state == AUTH_COMPLETE && client->proxy->route_name != NULL)
+    route_from_client (client, &buffer);
 
   if (buffer)
     queue_outgoing_buffer (&client->bus_side, buffer);
@@ -3064,6 +3306,9 @@ got_buffer_from_bus (FlatpakProxyClient *client, ProxySide *side, Buffer *buffer
       if (buffer && client_message_generates_reply (header))
         queue_expected_reply_from_client (client, header->serial, header->sender, EXPECTED_REPLY_NORMAL);
     }
+
+  if (client->auth_state == AUTH_COMPLETE && client->proxy->route_name != NULL)
+    route_from_bus (client, &buffer);
 
   if (buffer)
     queue_outgoing_buffer (&client->client_side, buffer);

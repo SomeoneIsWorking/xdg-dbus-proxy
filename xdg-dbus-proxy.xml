@@ -193,6 +193,20 @@
       names, so processes sharing one filtered bus can call and signal one another.</para></listitem>
     </varlistentry>
     <varlistentry>
+      <term><option>--route=<replaceable>NAME</replaceable>=<replaceable>OTHER</replaceable>@<replaceable>INTERFACE</replaceable></option></term>
+      <listitem>
+        <para>Send the clients' calls of <replaceable>INTERFACE</replaceable> on
+        <replaceable>NAME</replaceable> to <replaceable>OTHER</replaceable> while it has an owner,
+        and what <replaceable>OTHER</replaceable> sends them as if <replaceable>NAME</replaceable>
+        had sent it. The calls arrive on the path
+        <literal>/client/<replaceable>PID</replaceable></literal> followed by the path they were
+        made on, <replaceable>PID</replaceable> being the client's process. When such a call is
+        answered with an object path, calls on that object go to <replaceable>OTHER</replaceable>
+        too, on the path as it is, until the object sends a signal. Everything else passes as it
+        is. Cannot be used with <option>--filter</option>; may be given once.</para>
+      </listitem>
+    </varlistentry>
+    <varlistentry>
       <term><option>--see=<replaceable>NAME</replaceable></option></term>
       <listitem><para>Set the SEE policy for the given name.</para></listitem>
     </varlistentry>

@@ -51,6 +51,11 @@ void         flatpak_proxy_set_sloppy_names (FlatpakProxy *proxy,
                                              gboolean      sloppy_names);
 void         flatpak_proxy_set_peers_talk   (FlatpakProxy *proxy,
                                              gboolean      peers_talk);
+gboolean     flatpak_proxy_options_agree (FlatpakProxy *proxy);
+gboolean     flatpak_proxy_add_route (FlatpakProxy *proxy,
+                                      const char   *name,
+                                      const char   *to,
+                                      const char   *interface);
 void         flatpak_proxy_add_policy (FlatpakProxy *proxy,
                                        const char   *name,
                                        gboolean      name_is_subtree,

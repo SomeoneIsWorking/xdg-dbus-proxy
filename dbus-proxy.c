@@ -338,6 +338,23 @@ start_proxy (GPtrArray *args, guint *args_i)
           flatpak_proxy_set_sloppy_names (proxy, TRUE);
           *args_i += 1;
         }
+      else if (g_str_has_prefix (arg, "--route="))
+        {
+          g_auto(GStrv) names = g_strsplit (strchr (arg, '=') + 1, "=", 2);
+          char *interface = names[0] && names[1] ? strchr (names[1], '@') : NULL;
+
+          if (interface != NULL)
+            *interface++ = 0;
+
+          if (interface == NULL ||
+              !flatpak_proxy_add_route (proxy, names[0], names[1], interface))
+            {
+              g_printerr ("'%s' is not a valid NAME=OTHER@INTERFACE\n", strchr (arg, '=') + 1);
+              return FALSE;
+            }
+
+          *args_i += 1;
+        }
       else if (g_str_equal (arg, "--peers-talk"))
         {
           flatpak_proxy_set_peers_talk (proxy, TRUE);
@@ -348,6 +365,12 @@ start_proxy (GPtrArray *args, guint *args_i)
           if (!parse_generic_args (args, args_i))
             return FALSE;
         }
+    }
+
+  if (!flatpak_proxy_options_agree (proxy))
+    {
+      g_printerr ("--route cannot be used with --filter\n");
+      return FALSE;
     }
 
   if (!flatpak_proxy_start (proxy, &error))

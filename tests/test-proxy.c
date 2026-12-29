@@ -27,6 +27,7 @@
 #include <glib-unix.h>
 #include <glib/gstdio.h>
 #include <gio/gio.h>
+#include <gio/gunixfdlist.h>
 
 #include "backport-autoptr.h"
 
@@ -60,6 +61,11 @@
 #define CAN_RECEIVE_SOME_IFACE "org.example.CanReceiveThis"
 #define CAN_RECEIVE_SOME_SIGNAL "JustThisSignal"
 #define CAN_RECEIVE_SOME_PATH "/just/this/path"
+
+#define ROUTE_TO_NAME "com.example.RouteTo"
+#define ROUTE_IFACE "com.example.Routed"
+#define ROUTE_OBJECT_IFACE "com.example.RoutedObject"
+#define ROUTE_OBJECT_PATH "/made/1"
 
 #define IGNORE_IFACE "com.example.Ignore"
 #define IGNORE_METHOD "Ignore"
@@ -126,6 +132,7 @@ typedef struct
   Connection can_call_some_conn;
   Connection can_receive_anything_conn;
   Connection can_receive_some_conn;
+  Connection route_to_conn;
   GHashTable *connections_by_name;
   GSubprocess *dbus_daemon;
   GSubprocess *monitor;
@@ -439,9 +446,32 @@ enum
   PIPE_FDS
 };
 
-static void
-fixture_start_proxy (Fixture *f)
+static const char * const filter_options[] =
 {
+  "--filter",
+  "--log",
+  "--see=" CAN_SEE_NAME,
+  "--talk=" CAN_TALK_NAME,
+  "--own=" CAN_OWN_NAME,
+  "--call=" CAN_CALL_ANYTHING_NAME "=*",
+  "--call=" CAN_CALL_SOME_NAME "=" CAN_CALL_SOME_IFACE "." CAN_CALL_SOME_METHOD "@" CAN_CALL_SOME_PATH,
+  "--broadcast=" CAN_RECEIVE_ANYTHING_NAME "=*",
+  "--broadcast=" CAN_RECEIVE_SOME_NAME "=" CAN_RECEIVE_SOME_IFACE "." CAN_RECEIVE_SOME_SIGNAL "@" CAN_RECEIVE_SOME_PATH,
+  NULL
+};
+
+static const char * const route_options[] =
+{
+  "--log",
+  "--route=" CAN_TALK_NAME "=" ROUTE_TO_NAME "@" ROUTE_IFACE,
+  NULL
+};
+
+static void
+fixture_start_proxy_with (Fixture *f,
+                          const char * const *options)
+{
+  g_autoptr(GPtrArray) args = g_ptr_array_new ();
   g_autoptr(GSubprocessLauncher) launcher = NULL;
   g_autoptr(GError) error = NULL;
   g_autoptr(GVariant) tuple = NULL;
@@ -462,21 +492,15 @@ fixture_start_proxy (Fixture *f)
   g_subprocess_launcher_take_fd (launcher, sync_pipe[WRITE_END], 3);
   sync_pipe[WRITE_END] = -1;
 
-  f->proxy = g_subprocess_launcher_spawn (launcher, &error,
-                                          f->proxy_path,
-                                          "--fd=3",
-                                          f->dbus_address,
-                                          f->proxy_socket,
-                                          "--filter",
-                                          "--log",
-                                          "--see=" CAN_SEE_NAME,
-                                          "--talk=" CAN_TALK_NAME,
-                                          "--own=" CAN_OWN_NAME,
-                                          "--call=" CAN_CALL_ANYTHING_NAME "=*",
-                                          "--call=" CAN_CALL_SOME_NAME "=" CAN_CALL_SOME_IFACE "." CAN_CALL_SOME_METHOD "@" CAN_CALL_SOME_PATH,
-                                          "--broadcast=" CAN_RECEIVE_ANYTHING_NAME "=*",
-                                          "--broadcast=" CAN_RECEIVE_SOME_NAME "=" CAN_RECEIVE_SOME_IFACE "." CAN_RECEIVE_SOME_SIGNAL "@" CAN_RECEIVE_SOME_PATH,
-                                          NULL);
+  g_ptr_array_add (args, (char *) f->proxy_path);
+  g_ptr_array_add (args, "--fd=3");
+  g_ptr_array_add (args, f->dbus_address);
+  g_ptr_array_add (args, f->proxy_socket);
+  for (size_t i = 0; options[i] != NULL; i++)
+    g_ptr_array_add (args, (char *) options[i]);
+  g_ptr_array_add (args, NULL);
+
+  f->proxy = g_subprocess_launcher_spawnv (launcher, (const char * const *) args->pdata, &error);
   g_assert_no_error (error);
   g_assert_nonnull (f->proxy);
 
@@ -510,6 +534,12 @@ fixture_start_proxy (Fixture *f)
                                                     conn_filter_cb,
                                                     &f->proxied,
                                                     NULL);
+}
+
+static void
+fixture_start_proxy (Fixture *f)
+{
+  fixture_start_proxy_with (f, filter_options);
 }
 
 static void
@@ -1094,6 +1124,180 @@ test_reply (Fixture *f,
     }
 }
 
+/* What came last to one connection that answers every call */
+typedef struct
+{
+  int calls;
+  char *path;
+  char *sender;
+  char *interface;
+} Answerer;
+
+static GMutex answerer_lock;
+
+static void
+answerer_clear (Answerer *self)
+{
+  g_free (self->path);
+  g_free (self->sender);
+  g_free (self->interface);
+}
+
+/* Answers calls of the routed interface with an object, all others with nothing */
+static GDBusMessage *
+answer_cb (GDBusConnection *conn,
+           GDBusMessage *message,
+           gboolean incoming,
+           void *user_data)
+{
+  Answerer *self = user_data;
+  g_autoptr(GDBusMessage) reply = NULL;
+
+  if (!incoming || g_dbus_message_get_message_type (message) != G_DBUS_MESSAGE_TYPE_METHOD_CALL)
+    return message;
+
+  g_mutex_lock (&answerer_lock);
+  answerer_clear (self);
+  self->calls++;
+  self->path = g_strdup (g_dbus_message_get_path (message));
+  self->sender = g_strdup (g_dbus_message_get_sender (message));
+  self->interface = g_strdup (g_dbus_message_get_interface (message));
+  g_mutex_unlock (&answerer_lock);
+
+  reply = g_dbus_message_new_method_reply (message);
+  if (g_strcmp0 (g_dbus_message_get_interface (message), ROUTE_IFACE) == 0)
+    g_dbus_message_set_body (reply, g_variant_new ("(o)", ROUTE_OBJECT_PATH));
+  g_dbus_connection_send_message (conn, reply, G_DBUS_SEND_MESSAGE_FLAGS_NONE, NULL, NULL);
+
+  g_object_unref (message);
+  return NULL;
+}
+
+/* Calls @destination through the proxy; the reply's sender */
+static char *
+call_through_proxy (Fixture *f,
+                    const char *destination,
+                    const char *path,
+                    const char *interface,
+                    GUnixFDList *fds)
+{
+  g_autoptr(GDBusMessage) call = NULL;
+  g_autoptr(GDBusMessage) reply = NULL;
+  g_autoptr(GError) error = NULL;
+
+  call = g_dbus_message_new_method_call (destination, path, interface, "Do");
+  if (fds != NULL)
+    {
+      g_dbus_message_set_unix_fd_list (call, fds);
+      g_dbus_message_set_body (call, g_variant_new ("(h)", 0));
+    }
+  reply = g_dbus_connection_send_message_with_reply_sync (f->proxied.conn, call,
+                                                          G_DBUS_SEND_MESSAGE_FLAGS_NONE,
+                                                          -1, NULL, NULL, &error);
+  g_assert_no_error (error);
+  g_assert_cmpint (g_dbus_message_get_message_type (reply), ==, G_DBUS_MESSAGE_TYPE_METHOD_RETURN);
+  return g_strdup (g_dbus_message_get_sender (reply));
+}
+
+static void
+signal_cb (GDBusConnection *conn,
+           const char *sender,
+           const char *path,
+           const char *interface,
+           const char *name,
+           GVariant *body,
+           void *user_data)
+{
+  char **sender_p = user_data;
+
+  g_free (*sender_p);
+  *sender_p = g_strdup (sender);
+}
+
+static void
+test_route (Fixture *f,
+            gconstpointer context G_GNUC_UNUSED)
+{
+  Answerer kept = { 0 };
+  Answerer routed = { 0 };
+  g_autofree char *client_path = g_strdup_printf ("/client/%d" EXAMPLE_PATH, (int) getpid ());
+  g_autofree char *reply_sender = NULL;
+  g_autofree char *signal_sender = NULL;
+  g_autoptr(GUnixFDList) fds = g_unix_fd_list_new ();
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GVariant) released = NULL;
+  guint kept_filter;
+  guint routed_filter;
+
+  alarm (30);
+  fixture_connect (f, &f->route_to_conn, ROUTE_TO_NAME);
+  kept_filter = g_dbus_connection_add_filter (f->can_talk_conn.conn, answer_cb, &kept, NULL);
+  routed_filter = g_dbus_connection_add_filter (f->route_to_conn.conn, answer_cb, &routed, NULL);
+  fixture_start_proxy_with (f, route_options);
+
+  g_test_message ("The routed interface goes elsewhere, and the answer seems to come from the name called");
+  reply_sender = call_through_proxy (f, CAN_TALK_NAME, EXAMPLE_PATH, ROUTE_IFACE, NULL);
+  g_assert_cmpstr (reply_sender, ==, f->can_talk_conn.unique_name);
+  g_assert_cmpint (kept.calls, ==, 0);
+  g_assert_cmpint (routed.calls, ==, 1);
+  g_assert_cmpstr (routed.path, ==, client_path);
+  g_assert_cmpstr (routed.sender, ==, f->proxied.unique_name);
+
+  g_test_message ("So does a call of it on the name's owner");
+  g_free (call_through_proxy (f, f->can_talk_conn.unique_name, EXAMPLE_PATH, ROUTE_IFACE, NULL));
+  g_assert_cmpint (routed.calls, ==, 2);
+
+  g_test_message ("Other interfaces stay");
+  g_free (call_through_proxy (f, CAN_TALK_NAME, EXAMPLE_PATH, EXAMPLE_IFACE, NULL));
+  g_assert_cmpint (kept.calls, ==, 1);
+  g_assert_cmpstr (kept.path, ==, EXAMPLE_PATH);
+
+  g_test_message ("The object it was answered with is reached there");
+  g_free (call_through_proxy (f, CAN_TALK_NAME, ROUTE_OBJECT_PATH, ROUTE_OBJECT_IFACE, NULL));
+  g_assert_cmpint (routed.calls, ==, 3);
+  g_assert_cmpstr (routed.path, ==, ROUTE_OBJECT_PATH);
+
+  g_test_message ("Its signal comes from the name called, for a client that listens to that name only");
+  g_dbus_connection_signal_subscribe (f->proxied.conn, CAN_TALK_NAME, ROUTE_OBJECT_IFACE,
+                                      EXAMPLE_SIGNAL, ROUTE_OBJECT_PATH, NULL,
+                                      G_DBUS_SIGNAL_FLAGS_NONE, signal_cb, &signal_sender, NULL);
+  g_free (call_through_proxy (f, CAN_TALK_NAME, EXAMPLE_PATH, EXAMPLE_IFACE, NULL));
+  g_dbus_connection_emit_signal (f->route_to_conn.conn, f->proxied.unique_name, ROUTE_OBJECT_PATH,
+                                 ROUTE_OBJECT_IFACE, EXAMPLE_SIGNAL, NULL, &error);
+  g_assert_no_error (error);
+  while (signal_sender == NULL)
+    g_main_context_iteration (NULL, TRUE);
+  g_assert_cmpstr (signal_sender, ==, f->can_talk_conn.unique_name);
+
+  g_test_message ("Which ends the object: its path is the name's own again");
+  g_free (call_through_proxy (f, CAN_TALK_NAME, ROUTE_OBJECT_PATH, ROUTE_OBJECT_IFACE, NULL));
+  g_assert_cmpint (routed.calls, ==, 3);
+
+  g_test_message ("A call with a file descriptor stays, whole");
+  g_unix_fd_list_append (fds, STDERR_FILENO, &error);
+  g_assert_no_error (error);
+  g_free (call_through_proxy (f, CAN_TALK_NAME, EXAMPLE_PATH, ROUTE_IFACE, fds));
+  g_assert_cmpint (routed.calls, ==, 3);
+
+  g_test_message ("With nobody there, the name called answers itself");
+  released = g_dbus_connection_call_sync (f->route_to_conn.conn, DBUS_SERVICE_DBUS, DBUS_PATH_DBUS,
+                                          DBUS_INTERFACE_DBUS, "ReleaseName",
+                                          g_variant_new ("(s)", ROUTE_TO_NAME), NULL,
+                                          G_DBUS_CALL_FLAGS_NONE, -1, NULL, &error);
+  g_assert_no_error (error);
+  do_round_trip (&f->caller_conn, &f->proxied);
+  kept.calls = 0;
+  g_free (call_through_proxy (f, CAN_TALK_NAME, EXAMPLE_PATH, ROUTE_IFACE, NULL));
+  g_assert_cmpint (kept.calls, ==, 1);
+  g_assert_cmpint (routed.calls, ==, 3);
+
+  g_dbus_connection_remove_filter (f->can_talk_conn.conn, kept_filter);
+  g_dbus_connection_remove_filter (f->route_to_conn.conn, routed_filter);
+  connection_clear (&f->route_to_conn);
+  answerer_clear (&kept);
+  answerer_clear (&routed);
+}
+
 static void
 teardown (Fixture *f,
           gconstpointer context G_GNUC_UNUSED)
@@ -1166,6 +1370,7 @@ main (int argc,
   g_test_add ("/own", Fixture, NULL, setup, test_own, teardown);
   g_test_add ("/receive", Fixture, NULL, setup, test_receive, teardown);
   g_test_add ("/reply", Fixture, NULL, setup, test_reply, teardown);
+  g_test_add ("/route", Fixture, NULL, setup, test_route, teardown);
 
   return g_test_run ();
 }
